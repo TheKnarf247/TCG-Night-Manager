@@ -1,4 +1,5 @@
 ﻿#nullable enable
+
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -25,6 +26,15 @@ namespace NightManager
         private static ConfigEntry<int> FastForwardMaxStepsCfg = null!;
         private static ConfigEntry<bool> DebugLogsCfg = null!;
         private static ConfigEntry<float> DebugLogIntervalCfg = null!;
+        private static ConfigEntry<float> CustomerClearCheckIntervalCfg = null!;
+        private float _nextCustomerCheckAt = 0f;
+        private bool _cachedCustomersCleared = false;
+        private string _cachedCustomerReason = "ok";
+
+        // NEW: Play table un-stuck logic
+        private static ConfigEntry<bool> KickPlayTableWaitersCfg = null!;
+        private static ConfigEntry<float> KickRetryIntervalCfg = null!;
+        private static ConfigEntry<int> KickMaxAttemptsCfg = null!;
 
         private enum Stage
         {
@@ -34,35 +44,26 @@ namespace NightManager
         }
 
         private Stage _stage = Stage.Idle;
-
         private int _lastProcessedDay = -1;
         private float _stageStartedAt = -1f;
         private float _nextDebugLogAt = 0f;
 
         private LightManager? _lm;
 
+        // NEW: per-night playtable kick tracking
+        private int _kickAttemptCount = 0;
+        private float _nextKickAt = 0f;
+
         // LightManager clock fields
         private static readonly FieldInfo? TimeHourField = AccessTools.Field(typeof(LightManager), "m_TimeHour");
         private static readonly FieldInfo? TimeMinField = AccessTools.Field(typeof(LightManager), "m_TimeMin");
 
         // EndOfDayReportScreen private fields (from your decompile)
-        private static readonly FieldInfo? ReportIsLerpingField =
-            AccessTools.Field(typeof(EndOfDayReportScreen), "m_IsLerpingNumber");
+        private static readonly FieldInfo? ReportIsLerpingField = AccessTools.Field(typeof(EndOfDayReportScreen), "m_IsLerpingNumber");
+        private static readonly FieldInfo? NextDayButtonField = AccessTools.Field(typeof(EndOfDayReportScreen), "m_NextDayButton");
 
-        private static readonly FieldInfo? ReportIndexField =
-            AccessTools.Field(typeof(EndOfDayReportScreen), "m_CurrentReportTextIndex");
-
-        private static readonly FieldInfo? ReportListField =
-            AccessTools.Field(typeof(EndOfDayReportScreen), "m_EndDayReportTextUIList");
-
-        private static readonly FieldInfo? NextDayButtonField =
-            AccessTools.Field(typeof(EndOfDayReportScreen), "m_NextDayButton");
-
-        private static readonly MethodInfo? OnPressGoNextButtonMethod =
-            AccessTools.Method(typeof(EndOfDayReportScreen), "OnPressGoNextButton");
-
-        private static readonly MethodInfo? OnPressGoNextDayMethod =
-            AccessTools.Method(typeof(EndOfDayReportScreen), "OnPressGoNextDay");
+        private static readonly MethodInfo? OnPressGoNextButtonMethod = AccessTools.Method(typeof(EndOfDayReportScreen), "OnPressGoNextButton");
+        private static readonly MethodInfo? OnPressGoNextDayMethod = AccessTools.Method(typeof(EndOfDayReportScreen), "OnPressGoNextDay");
 
         private void Awake()
         {
@@ -74,9 +75,17 @@ namespace NightManager
             AutoPayBillsCfg = Config.Bind("02-Bills", "AutoPayBillsAtNight", true, "Automatically pay rent/electric/employee bills at night (before going to next day).");
             RequireEnoughMoneyCfg = Config.Bind("02-Bills", "RequireEnoughMoney", true, "Only pay bills if you have enough money for the full amount.");
 
-            MinDelayAt2100Cfg = Config.Bind("03-Timing", "MinimumDelayAfter2100Seconds", 2.0f, "Delay after 21:00 before attempting to advance (helps avoid edge timing issues).");
+            MinDelayAt2100Cfg = Config.Bind("03-Timing", "MinimumDelayAfter2100Seconds", 10.0f, "Delay after 21:00 before attempting to advance (helps avoid edge timing issues).");
             FastForwardReportCfg = Config.Bind("03-Timing", "FastForwardEndOfDayReport", true, "Automatically click through the end-of-day report to finish its number animation (prevents stuck report SFX).");
-            FastForwardMaxStepsCfg = Config.Bind("03-Timing", "FastForwardMaxSteps", 200, "Safety cap for how many \"next\" clicks we simulate while fast-forwarding the report.");
+            FastForwardMaxStepsCfg = Config.Bind("03-Timing", "FastForwardMaxSteps", 20, "Safety cap for how many \"next\" clicks we simulate while fast-forwarding the report.");
+            CustomerClearCheckIntervalCfg = Config.Bind("03-Timing", "CustomerClearCheckIntervalSeconds", 5.0f, "How often to re-check whether customers are cleared after 21:00. Higher = less lag.");
+            // NEW configs
+            KickPlayTableWaitersCfg = Config.Bind("04-PlayTables", "KickPlayTableWaitersAtClose", true,
+                "At 21:00, force any play-table customers who are waiting for an opponent to stand up (calls the table's own StopTableGame). Prevents end-of-day softlocks.");
+            KickRetryIntervalCfg = Config.Bind("04-PlayTables", "KickRetryIntervalSeconds", 10.0f,
+                "While waiting for the shop to clear, re-scan play tables on this interval (seconds).");
+            KickMaxAttemptsCfg = Config.Bind("04-PlayTables", "KickMaxAttemptsPerNight", 12,
+                "Safety cap for how many play-table kick scans we do per night.");
 
             DebugLogsCfg = Config.Bind("99-Debug", "EnableDebugLogs", true, "Print logs explaining why the day is not advancing.");
             DebugLogIntervalCfg = Config.Bind("99-Debug", "DebugLogIntervalSeconds", 3.0f, "How often to print waiting/status logs while at end of day.");
@@ -102,8 +111,9 @@ namespace NightManager
             }
 
             int currentDay = CPlayerData.m_CurrentDay;
-            if (_lastProcessedDay == currentDay && _stage == Stage.Idle)
-                return;
+
+            // If we've already processed this day and we're idle, nothing to do
+            if (_lastProcessedDay == currentDay && _stage == Stage.Idle) return;
 
             // Read clock
             int hour = SafeReadInt(_lm, TimeHourField, fallback: -1);
@@ -119,7 +129,16 @@ namespace NightManager
                     _stage = Stage.Idle;
                     _stageStartedAt = -1f;
                 }
+
                 _nextDebugLogAt = 0f;
+                _nextCustomerCheckAt = 0f;
+                _cachedCustomersCleared = false;
+                _cachedCustomerReason = "ok";
+
+                // NEW: reset kick tracking when we're not at 21:00
+                _kickAttemptCount = 0;
+                _nextKickAt = 0f;
+
                 return;
             }
 
@@ -135,6 +154,11 @@ namespace NightManager
             {
                 _stage = Stage.OpeningReport;
                 _stageStartedAt = Time.time;
+
+                // NEW: initialize kick schedule for the night
+                _kickAttemptCount = 0;
+                _nextKickAt = Time.time;
+
                 DebugGate($"Hit 21:00. Starting end-of-day flow for day {currentDay}.");
             }
 
@@ -145,11 +169,29 @@ namespace NightManager
                 return;
             }
 
-            // Customer gate
-            if (WaitForCustomersCfg.Value && !AreCustomersCleared(out string reason))
+            // NEW: Before we decide "customers not cleared", unstick any play-table waiters.
+            // This does NOT force the day to end; it just makes stuck customers resume normal behavior (checkout/leave).
+            if (KickPlayTableWaitersCfg.Value)
             {
-                DebugGate($"Waiting customers: {reason} (day {currentDay})");
-                return;
+                TryKickPlayTableWaitersIfDue();
+            }
+
+            // Customer gate
+            if (WaitForCustomersCfg.Value)
+            {
+                float interval = Mathf.Clamp(CustomerClearCheckIntervalCfg.Value, 0.1f, 10f);
+
+                if (Time.time >= _nextCustomerCheckAt)
+                {
+                    _nextCustomerCheckAt = Time.time + interval;
+                    _cachedCustomersCleared = AreCustomersCleared(out _cachedCustomerReason);
+                }
+
+                if (!_cachedCustomersCleared)
+                {
+                    DebugGate($"Waiting customers: {_cachedCustomerReason} (day {currentDay})");
+                    return;
+                }
             }
 
             // Stage: open report
@@ -157,8 +199,7 @@ namespace NightManager
             {
                 try
                 {
-                    if (AutoPayBillsCfg.Value)
-                        AutoPayBills();
+                    if (AutoPayBillsCfg.Value) AutoPayBills();
                 }
                 catch (Exception ex)
                 {
@@ -169,6 +210,7 @@ namespace NightManager
 
                 _stage = Stage.Advancing;
                 _stageStartedAt = Time.time;
+
                 DebugGate($"Opened report (or attempted). Now advancing (day {currentDay}).");
                 return;
             }
@@ -176,8 +218,7 @@ namespace NightManager
             // Stage: advance (after report is definitely open)
             if (_stage == Stage.Advancing)
             {
-                if (Time.time - _stageStartedAt < 0.25f)
-                    return;
+                if (Time.time - _stageStartedAt < 0.25f) return;
 
                 if (!EndOfDayReportScreen.IsActive())
                 {
@@ -193,7 +234,7 @@ namespace NightManager
                     return;
                 }
 
-                // FAST-FORWARD: simulate the same thing a player does (click/hold) so the screen stops its own SFX properly.
+                // FAST-FORWARD report if enabled
                 if (FastForwardReportCfg.Value)
                     FastForwardReportToEnd(reportInst);
 
@@ -212,17 +253,95 @@ namespace NightManager
             }
         }
 
+        // =========================
+        // NEW: Play table un-stuck
+        // =========================
+        private void TryKickPlayTableWaitersIfDue()
+        {
+            // Safety caps
+            int maxAttempts = Mathf.Clamp(KickMaxAttemptsCfg.Value, 0, 999);
+            if (maxAttempts == 0) return;
+            if (_kickAttemptCount >= maxAttempts) return;
+
+            float interval = Mathf.Max(0.25f, KickRetryIntervalCfg.Value);
+            if (Time.time < _nextKickAt) return;
+
+            _nextKickAt = Time.time + interval;
+            _kickAttemptCount++;
+
+            int kickedTables = 0;
+            int kickedCustomers = 0;
+
+            try
+            {
+                // Resources.FindObjectsOfTypeAll catches inactive/disabled tables too (safer in Unity mod land).
+                var tables = Resources.FindObjectsOfTypeAll<InteractablePlayTable>();
+                if (tables == null || tables.Length == 0) return;
+
+                foreach (var t in tables)
+                {
+                    if (t == null) continue;
+
+                    // We only want the deadlock case: table is "looking for player" (someone waiting).
+                    // Using true means "find tables with player waiting".
+                    bool stuckWaiting = false;
+                    try
+                    {
+                        stuckWaiting = t.IsLookingForPlayer(findTableWithPlayerWaiting: true);
+                    }
+                    catch
+                    {
+                        // If something weird happens, skip this table
+                        continue;
+                    }
+
+                    if (!stuckWaiting) continue;
+
+                    // Optional extra guard: ensure at least 1 player present
+                    int players = 0;
+                    try { players = t.GetCurrentPlayerCount(); } catch { players = 0; }
+                    if (players <= 0) continue;
+
+                    // This calls StopTableGame() internally, releasing customers back to normal AI.
+                    try
+                    {
+                        t.OnPressGoNextDay();
+                        kickedTables++;
+                        kickedCustomers += players;
+                    }
+                    catch
+                    {
+                        // ignore and continue; we don't want to break end-of-day
+                    }
+                }
+            }
+            catch
+            {
+                // swallow — don't block day progression if this fails
+            }
+
+            if (kickedTables > 0)
+            {
+                Logger.LogInfo($"[NightManager] PlayTable cleanup: released waiting players on {kickedTables} table(s) (~{kickedCustomers} customer(s)). Attempt {_kickAttemptCount}/{maxAttempts}.");
+            }
+            else
+            {
+                DebugGate($"PlayTable cleanup: no waiting tables found. Attempt {_kickAttemptCount}/{maxAttempts}.");
+            }
+        }
+
+        // =========================
+        // End-of-day report helpers
+        // =========================
         private static bool TryPressGoNextDay(EndOfDayReportScreen reportInst)
         {
             try
             {
-                // If still lerping, don't press go-next-day yet (game won't anyway)
-                if (IsReportLerping(reportInst))
-                    return false;
+                // If still lerping, don't press go-next-day yet
+                if (IsReportLerping(reportInst)) return false;
 
                 // If next-day button isn't active yet, don't try
-                if (!IsNextDayButtonActive(reportInst))
-                    return false;
+                if (!IsNextDayButtonActive(reportInst)) return false;
 
                 // Call the real method
                 if (OnPressGoNextDayMethod != null)
@@ -246,11 +365,9 @@ namespace NightManager
             try
             {
                 // If it's not lerping, we're done.
-                if (!IsReportLerping(reportInst))
-                    return;
+                if (!IsReportLerping(reportInst)) return;
 
                 int max = Mathf.Clamp(FastForwardMaxStepsCfg.Value, 10, 5000);
-
                 for (int i = 0; i < max; i++)
                 {
                     // This is exactly what the screen uses to progress the report.
@@ -259,7 +376,7 @@ namespace NightManager
                     else
                         reportInst.OnPressGoNextButton();
 
-                    // Stop as soon as the game says we're done lerping (this is where it enables NextDayButton & stops holding states)
+                    // Stop as soon as the game says we're done lerping
                     if (!IsReportLerping(reportInst))
                         break;
                 }
@@ -323,9 +440,7 @@ namespace NightManager
         {
             try
             {
-                if (EndOfDayReportScreen.IsActive())
-                    return;
-
+                if (EndOfDayReportScreen.IsActive()) return;
                 EndOfDayReportScreen.OpenScreen();
             }
             catch
@@ -343,13 +458,25 @@ namespace NightManager
             try
             {
                 var cmType = AccessTools.TypeByName("CustomerManager");
-                if (cmType == null) { reason = "CustomerManager not found (failing open)"; return true; }
+                if (cmType == null)
+                {
+                    reason = "CustomerManager not found (failing open)";
+                    return true;
+                }
 
                 object? cmInstance = GetCSingletonInstance(cmType);
-                if (cmInstance == null) { reason = "CustomerManager.Instance null (failing open)"; return true; }
+                if (cmInstance == null)
+                {
+                    reason = "CustomerManager.Instance null (failing open)";
+                    return true;
+                }
 
                 var customerType = AccessTools.TypeByName("Customer");
-                if (customerType == null) { reason = "Customer type not found (failing open)"; return true; }
+                if (customerType == null)
+                {
+                    reason = "Customer type not found (failing open)";
+                    return true;
+                }
 
                 var lists = new List<IList>();
                 foreach (var f in cmType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
@@ -364,7 +491,11 @@ namespace NightManager
                     }
                 }
 
-                if (lists.Count == 0) { reason = "No customer lists found (failing open)"; return true; }
+                if (lists.Count == 0)
+                {
+                    reason = "No customer lists found (failing open)";
+                    return true;
+                }
 
                 int inside = 0;
                 int inQueue = 0;
@@ -405,7 +536,6 @@ namespace NightManager
         private static object? GetCSingletonInstance(Type targetType)
         {
             var csingletonType = typeof(CSingleton<>).MakeGenericType(targetType);
-
             var prop = csingletonType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
             if (prop != null) return prop.GetValue(null, null);
 
@@ -429,8 +559,7 @@ namespace NightManager
             if (total <= 0f) return;
 
             bool canAfford = CPlayerData.m_CoinAmountDouble >= (double)total;
-            if (RequireEnoughMoneyCfg.Value && !canAfford)
-                return;
+            if (RequireEnoughMoneyCfg.Value && !canAfford) return;
 
             if (rentAmt > 0f) PriceChangeManager.AddTransaction(-rentAmt, ETransactionType.PayBillRent, 0, 0, null);
             if (elecAmt > 0f) PriceChangeManager.AddTransaction(-elecAmt, ETransactionType.PayBillElectric, 0, 0, null);
